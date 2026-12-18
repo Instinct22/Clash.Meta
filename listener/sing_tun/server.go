@@ -133,7 +133,24 @@ func checkTunName(tunName string) (ok bool) {
 	return true
 }
 
-func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (l *Listener, err error) {
+func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (*Listener, error) {
+	return newListener(options, tunnel, nil, additions...)
+}
+
+// StartTimings keeps attempted stages, including a failed call that took
+// less than one microsecond. A nil duration means the stage was not reached.
+type StartTimings struct {
+	Device *time.Duration
+	Stack  *time.Duration
+}
+
+func NewWithTimings(options LC.Tun, tunnel C.Tunnel) (*Listener, StartTimings, error) {
+	var timings StartTimings
+	l, err := newListener(options, tunnel, &timings)
+	return l, timings, err
+}
+
+func newListener(options LC.Tun, tunnel C.Tunnel, timings *StartTimings, additions ...inbound.Addition) (l *Listener, err error) {
 	if len(additions) == 0 {
 		additions = []inbound.Addition{
 			inbound.WithInName("DEFAULT-TUN"),
@@ -478,7 +495,12 @@ func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (l *Lis
 		}
 
 	}
+	started := time.Now()
 	tunIf, err := tunNew(tunOptions)
+	if timings != nil {
+		elapsed := time.Since(started)
+		timings.Device = &elapsed
+	}
 	if err != nil {
 		err = E.Cause(err, "configure tun interface")
 		return
@@ -504,12 +526,15 @@ func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (l *Lis
 	}
 	l.tunIf = tunIf
 
+	started = time.Now()
 	tunStack, err := tun.NewStack(strings.ToLower(options.Stack.String()), stackOptions)
-	if err != nil {
-		return
+	if err == nil {
+		err = tunStack.Start()
 	}
-
-	err = tunStack.Start()
+	if timings != nil {
+		elapsed := time.Since(started)
+		timings.Stack = &elapsed
+	}
 	if err != nil {
 		return
 	}

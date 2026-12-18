@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/metacubex/mihomo/adapter/inbound"
 	C "github.com/metacubex/mihomo/constant"
@@ -496,9 +497,24 @@ func ReCreateMixed(port int, tunnel C.Tunnel) {
 }
 
 func ReCreateTun(tunConf LC.Tun, tunnel C.Tunnel) {
+	ReCreateTunWithTimings(tunConf, tunnel)
+}
+
+// TunTimings belongs to one ReCreateTun call. Close and New are nil when
+// the corresponding listener operation was skipped. StartTimings is part of New.
+type TunTimings struct {
+	Lock  time.Duration
+	Close *time.Duration
+	New   *time.Duration
+	sing_tun.StartTimings
+}
+
+func ReCreateTunWithTimings(tunConf LC.Tun, tunnel C.Tunnel) (timings TunTimings) {
 	tunConf.Sort()
 
+	started := time.Now()
 	tunMux.Lock()
+	timings.Lock = time.Since(started)
 	defer func() {
 		LastTunConf = tunConf
 		tunMux.Unlock()
@@ -517,19 +533,29 @@ func ReCreateTun(tunConf LC.Tun, tunnel C.Tunnel) {
 		return
 	}
 
-	closeTunListener()
+	if tunLister != nil {
+		started = time.Now()
+		closeTunListener()
+		elapsed := time.Since(started)
+		timings.Close = &elapsed
+	}
 
 	if !tunConf.Enable {
 		return
 	}
 
-	lister, err := sing_tun.New(tunConf, tunnel)
+	started = time.Now()
+	lister, stages, err := sing_tun.NewWithTimings(tunConf, tunnel)
+	elapsed := time.Since(started)
+	timings.New = &elapsed
+	timings.StartTimings = stages
 	if err != nil {
 		return
 	}
 	tunLister = lister
 
 	log.Infoln("[TUN] Tun adapter listening at: %s", tunLister.Address())
+	return
 }
 
 func PatchTunnel(tunnels []LC.Tunnel, tunnel C.Tunnel) {

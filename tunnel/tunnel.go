@@ -22,6 +22,7 @@ import (
 	"github.com/metacubex/mihomo/component/resolver"
 	"github.com/metacubex/mihomo/component/slowdown"
 	"github.com/metacubex/mihomo/component/sniffer"
+	"github.com/metacubex/mihomo/component/tcpoutcome"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/constant/features"
 	P "github.com/metacubex/mihomo/constant/provider"
@@ -581,8 +582,9 @@ func handleTCPConn(connCtx C.ConnContext) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), C.DefaultTCPTimeout)
 	defer cancel()
+	outcome := tcpoutcome.Begin()
 	remoteConn, err := retry(ctx, func(ctx context.Context) (remoteConn C.Conn, err error) {
-		remoteConn, err = proxy.DialContext(ctx, dialMetadata)
+		remoteConn, err = proxy.DialContext(outcome.WithAttempt(ctx), dialMetadata)
 		if err != nil {
 			return
 		}
@@ -615,6 +617,7 @@ func handleTCPConn(connCtx C.ConnContext) {
 	}, func(err error) {
 		logMetadataErr(metadata, rule, proxy, err)
 	})
+	outcome.Finish(err)
 	if err != nil {
 		return
 	}

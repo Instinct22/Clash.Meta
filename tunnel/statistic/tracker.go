@@ -3,6 +3,7 @@ package statistic
 import (
 	"io"
 	"net"
+	"sync"
 	"time"
 
 	"github.com/metacubex/mihomo/common/atomic"
@@ -21,7 +22,22 @@ type Tracker interface {
 	C.Connection
 }
 
+// FirstResponseObserver is configured once, before the tunnel starts.
+// A new proxy flow captures a launch-scoped callback, never a global current
+// session on read. No destination, packet, or connection ID crosses the hook.
+var FirstResponseObserver func() func()
+
+// Capture before sniffing or dialing. A slow dial must not attach an old
+// flow to the listener that happens to be active when it completes.
+func CaptureFirstResponse(metadata *C.Metadata) func() {
+	if FirstResponseObserver != nil && metadata.Type == C.TUN {
+		return FirstResponseObserver()
+	}
+	return nil
+}
+
 type TrackerInfo struct {
+	onResponse    func()
 	UUID          uuid.UUID    `json:"id"`
 	Metadata      *C.Metadata  `json:"metadata"`
 	UploadTotal   atomic.Int64 `json:"upload"`
@@ -31,6 +47,20 @@ type TrackerInfo struct {
 	ProviderChain C.Chain      `json:"providerChains"`
 	Rule          string       `json:"rule"`
 	RulePayload   string       `json:"rulePayload"`
+}
+
+func (t *TrackerInfo) observeResponse(accounted, direct bool, capture []func()) {
+	if len(capture) == 1 && capture[0] != nil && accounted && !direct &&
+		t.Metadata.Type == C.TUN && t.Chain.Last() != "" && t.Chain.Last() != "DIRECT" {
+		t.onResponse = sync.OnceFunc(capture[0])
+	}
+}
+
+func (t *TrackerInfo) downloaded(n int64) {
+	t.DownloadTotal.Add(n)
+	if n > 0 && t.onResponse != nil && t.UploadTotal.Load() > 0 {
+		t.onResponse()
+	}
 }
 
 type tcpTracker struct {
@@ -56,7 +86,7 @@ func (tt *tcpTracker) Read(b []byte) (int, error) {
 	if tt.pushToManager {
 		tt.manager.PushDownloaded(tt.direct, download)
 	}
-	tt.DownloadTotal.Add(download)
+	tt.downloaded(download)
 	return n, err
 }
 
@@ -66,7 +96,7 @@ func (tt *tcpTracker) ReadBuffer(buffer *buf.Buffer) (err error) {
 	if tt.pushToManager {
 		tt.manager.PushDownloaded(tt.direct, download)
 	}
-	tt.DownloadTotal.Add(download)
+	tt.downloaded(download)
 	return
 }
 
@@ -75,7 +105,7 @@ func (tt *tcpTracker) UnwrapReader() (io.Reader, []N.CountFunc) {
 		if tt.pushToManager {
 			tt.manager.PushDownloaded(tt.direct, download)
 		}
-		tt.DownloadTotal.Add(download)
+		tt.downloaded(download)
 	}}
 }
 
@@ -117,7 +147,7 @@ func (tt *tcpTracker) Upstream() any {
 	return tt.Conn
 }
 
-func NewTCPTracker(conn C.Conn, manager *Manager, metadata *C.Metadata, rule C.Rule, uploadTotal int64, downloadTotal int64, pushToManager bool) *tcpTracker {
+func NewTCPTracker(conn C.Conn, manager *Manager, metadata *C.Metadata, rule C.Rule, uploadTotal int64, downloadTotal int64, pushToManager bool, capture ...func()) *tcpTracker {
 	metadata.RemoteDst = conn.RemoteDestination()
 
 	tt := &tcpTracker{
@@ -151,6 +181,7 @@ func NewTCPTracker(conn C.Conn, manager *Manager, metadata *C.Metadata, rule C.R
 		tt.TrackerInfo.RulePayload = rule.Payload()
 	}
 
+	tt.observeResponse(pushToManager, tt.direct, capture)
 	manager.Join(tt)
 	return tt
 }
@@ -178,7 +209,7 @@ func (ut *udpTracker) ReadFrom(b []byte) (int, net.Addr, error) {
 	if ut.pushToManager {
 		ut.manager.PushDownloaded(ut.direct, download)
 	}
-	ut.DownloadTotal.Add(download)
+	ut.downloaded(download)
 	return n, addr, err
 }
 
@@ -188,7 +219,7 @@ func (ut *udpTracker) WaitReadFrom() (data []byte, put func(), addr net.Addr, er
 	if ut.pushToManager {
 		ut.manager.PushDownloaded(ut.direct, download)
 	}
-	ut.DownloadTotal.Add(download)
+	ut.downloaded(download)
 	return
 }
 
@@ -211,7 +242,7 @@ func (ut *udpTracker) Upstream() any {
 	return ut.PacketConn
 }
 
-func NewUDPTracker(conn C.PacketConn, manager *Manager, metadata *C.Metadata, rule C.Rule, uploadTotal int64, downloadTotal int64, pushToManager bool) *udpTracker {
+func NewUDPTracker(conn C.PacketConn, manager *Manager, metadata *C.Metadata, rule C.Rule, uploadTotal int64, downloadTotal int64, pushToManager bool, capture ...func()) *udpTracker {
 	metadata.RemoteDst = conn.RemoteDestination()
 
 	ut := &udpTracker{
@@ -245,6 +276,7 @@ func NewUDPTracker(conn C.PacketConn, manager *Manager, metadata *C.Metadata, ru
 		ut.TrackerInfo.RulePayload = rule.Payload()
 	}
 
+	ut.observeResponse(pushToManager, ut.direct, capture)
 	manager.Join(ut)
 	return ut
 }

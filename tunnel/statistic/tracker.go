@@ -91,8 +91,13 @@ func (tt *tcpTracker) Read(b []byte) (int, error) {
 }
 
 func (tt *tcpTracker) ReadBuffer(buffer *buf.Buffer) (err error) {
+	// The caller may already have data in the buffer, including on EOF.
+	before := buffer.Len()
 	err = tt.Conn.ReadBuffer(buffer)
-	download := int64(buffer.Len())
+	download := int64(buffer.Len() - before)
+	if download <= 0 {
+		return
+	}
 	if tt.pushToManager {
 		tt.manager.PushDownloaded(tt.direct, download)
 	}
@@ -122,6 +127,11 @@ func (tt *tcpTracker) Write(b []byte) (int, error) {
 func (tt *tcpTracker) WriteBuffer(buffer *buf.Buffer) (err error) {
 	upload := int64(buffer.Len())
 	err = tt.Conn.WriteBuffer(buffer)
+	// WriteBuffer reports no byte count on failure. Never infer a successful
+	// upload (and hence a response) from the size of the attempted write.
+	if err != nil {
+		return
+	}
 	if tt.pushToManager {
 		tt.manager.PushUploaded(tt.direct, upload)
 	}

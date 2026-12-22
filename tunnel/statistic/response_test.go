@@ -1,10 +1,12 @@
 package statistic
 
 import (
+	"io"
 	"net"
 	"testing"
 	"time"
 
+	"github.com/metacubex/mihomo/common/buf"
 	C "github.com/metacubex/mihomo/constant"
 )
 
@@ -128,5 +130,59 @@ func TestFirstResponseUDPReadPaths(t *testing.T) {
 		if hits != 1 {
 			t.Fatal("missing datagram")
 		}
+	}
+}
+
+type bufferedResponseConn struct {
+	responseConn
+	writeErr   error
+	appendByte bool
+}
+
+func (c bufferedResponseConn) WriteBuffer(b *buf.Buffer) error {
+	b.Release()
+	return c.writeErr
+}
+func (c bufferedResponseConn) ReadBuffer(b *buf.Buffer) error {
+	if c.appendByte {
+		_, err := b.Write([]byte{7})
+		return err
+	}
+	return io.EOF
+}
+func TestFirstResponseBufferedAccounting(t *testing.T) {
+	for _, tc := range []struct {
+		name                       string
+		writeErr                   error
+		appendByte                 bool
+		wantUp, wantDown, wantHits int64
+	}{
+		{"failed-write", io.ErrClosedPipe, true, 0, 1, 0},
+		{"empty-read-with-prefix", nil, false, 1, 0, 0},
+		{"successful-exchange", nil, true, 1, 1, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var hits int64
+			manager := &Manager{}
+			conn := bufferedResponseConn{writeErr: tc.writeErr, appendByte: tc.appendByte}
+			tr := NewTCPTracker(conn, manager, &C.Metadata{Type: C.TUN}, nil, 0, 0, true, func() { hits++ })
+			defer manager.Leave(tr)
+			if err := tr.WriteBuffer(buf.As([]byte{1})); err != tc.writeErr {
+				t.Fatal(err)
+			}
+			b := buf.New()
+			defer b.Release()
+			if _, err := b.Write([]byte{2}); err != nil {
+				t.Fatal(err)
+			}
+			err := tr.ReadBuffer(b)
+			if (tc.appendByte && err != nil) || (!tc.appendByte && err != io.EOF) {
+				t.Fatalf("read returned %v", err)
+			}
+			up, down := tr.UploadTotal.Load(), tr.DownloadTotal.Load()
+			if hits != tc.wantHits || up != tc.wantUp || down != tc.wantDown || manager.uploadTotal.Load() != tc.wantUp || manager.downloadTotal.Load() != tc.wantDown {
+				t.Fatalf("responses %d, bytes %d/%d, manager %d/%d", hits, up, down, manager.uploadTotal.Load(), manager.downloadTotal.Load())
+			}
+		})
 	}
 }

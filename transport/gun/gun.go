@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/metacubex/mihomo/common/buf"
+	"github.com/metacubex/mihomo/common/contextutils"
 	"github.com/metacubex/mihomo/common/httputils"
 	"github.com/metacubex/mihomo/common/pool"
 	tlsC "github.com/metacubex/mihomo/component/tls"
@@ -53,10 +54,11 @@ type Conn struct {
 	reader   io.ReadCloser
 	remain   int
 
-	closeMutex sync.Mutex
-	closed     bool
-	onClose    func()
-	activity   *Activity
+	closeMutex   sync.Mutex
+	closed       bool
+	onClose      func()
+	cancelStream context.CancelFunc
+	activity     *Activity
 
 	// deadlines
 	deadline *time.Timer
@@ -208,6 +210,11 @@ func (g *Conn) Close() error {
 		return nil
 	}
 	g.closed = true
+	// A response body can wait for HTTP/2 shutdown in Close. Cancel
+	// before entering it, even when headers have already arrived.
+	if g.cancelStream != nil {
+		g.cancelStream()
+	}
 
 	var errorArr []error
 
@@ -291,6 +298,13 @@ func NewTransport(dialFn DialFn, tlsConfig *vmess.TLSConfig, gunCfg *Config) *Tr
 	dialFunc := func(ctx context.Context, network, addr string) (net.Conn, error) {
 		ctx, cancel := context.WithTimeout(ctx, C.DefaultTLSTimeout)
 		defer cancel()
+		// HTTP can detach a shared dial from the stream that started it.
+		// Closing the transport must still stop its TCP and TLS handshake.
+		stop := contextutils.AfterFunc(wrap.ctx, cancel)
+		defer stop()
+		if err := wrap.ctx.Err(); err != nil {
+			return nil, err
+		}
 		pconn, err := dialFn(ctx, network, addr)
 		if err != nil {
 			return nil, err
@@ -392,7 +406,10 @@ func (t *Transport) dial(onClose func()) *Conn {
 		ProtoMinor: 0,
 		Header:     header,
 	}
-	request = request.WithContext(t.ctx)
+	// A stream may close before it gets a connection or response headers.
+	// Closing its pipe alone cannot interrupt RoundTrip in either wait.
+	streamCtx, cancelStream := context.WithCancel(t.ctx)
+	request = request.WithContext(streamCtx)
 	initStarted := make(chan struct{})
 
 	conn := &Conn{
@@ -405,8 +422,9 @@ func (t *Transport) dial(onClose func()) *Conn {
 			}
 			return response.Body, nil
 		},
-		writer:   writer,
-		activity: &t.activity,
+		writer:       writer,
+		activity:     &t.activity,
+		cancelStream: cancelStream,
 	}
 
 	t.count.Add(1)

@@ -31,6 +31,7 @@ func (f NetDialerFunc) DialContext(ctx context.Context, network, address string)
 }
 
 type option struct {
+	probe         *ProbeTrace
 	interfaceName string
 	fallbackBind  bool
 	addrReuse     bool

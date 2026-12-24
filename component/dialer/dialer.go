@@ -150,6 +150,9 @@ func dialContext(ctx context.Context, network string, destination netip.Addr, po
 		_netDialer := *netDialer.(*net.Dialer)
 		netDialer = &_netDialer // make a copy
 	default:
+		if opt.probe != nil {
+			return opt.probe.customDial(ctx, netDialer, network, address)
+		}
 		return netDialer.DialContext(ctx, network, address)
 	}
 
@@ -160,6 +163,10 @@ func dialContext(ctx context.Context, network string, destination netip.Addr, po
 	if DefaultSocketHook != nil { // ignore interfaceName, routingMark and tfo when DefaultSocketHook not null (in CMFA)
 		socketHookToToDialer(dialer)
 	} else {
+		var selection *probeStep
+		if opt.probe != nil {
+			selection = opt.probe.begin("interface")
+		}
 		if opt.interfaceName == "" {
 			opt.interfaceName = DefaultInterface.Load()
 		}
@@ -174,6 +181,9 @@ func dialContext(ctx context.Context, network string, destination netip.Addr, po
 				bind = fallbackBindIfaceToDialer
 			}
 			if err := bind(opt.interfaceName, dialer, network, destination); err != nil {
+				if selection != nil {
+					opt.probe.fail(selection, err)
+				}
 				return nil, err
 			}
 		}
@@ -188,6 +198,9 @@ func dialContext(ctx context.Context, network string, destination netip.Addr, po
 		}
 	}
 
+	if opt.probe != nil {
+		return opt.probe.dialSocket(ctx, dialer, network, address)
+	}
 	return dialer.DialContext(ctx, network, address)
 }
 

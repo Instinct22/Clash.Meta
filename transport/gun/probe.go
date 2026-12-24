@@ -5,6 +5,8 @@ import (
 	"net"
 	"sync/atomic"
 	"time"
+
+	"github.com/metacubex/mihomo/component/dialer"
 )
 
 // Probe stages, in the order a connection reaches them.
@@ -16,6 +18,7 @@ const (
 
 // Trace records how far a probe connection got and when.
 type Trace struct {
+	Dial    dialer.ProbeTrace
 	start   time.Time
 	tcpDone atomic.Int64
 	tlsDone atomic.Int64
@@ -75,7 +78,7 @@ func (c *Client) DialProbe(ctx context.Context) (net.Conn, *Trace) {
 	transport := c.maker()
 	trace := &Trace{start: time.Now()}
 	transport.trace = trace
-	transport.bind(ctx)
+	transport.bind(trace.Dial.Context(ctx))
 	conn := transport.dial(func() { _ = transport.Close() })
 	return conn, trace
 }

@@ -24,6 +24,29 @@ func (a *Activity) read(now int64) {
 	a.pendingSince.Store(0)
 }
 
+// Opening and closing streams must agree on when the transport became idle.
+// Byte accounting itself stays lock-free, even while a stream is closing.
+func (t *Transport) openStream() *Activity {
+	t.streamMu.Lock()
+	defer t.streamMu.Unlock()
+	t.count.Add(1)
+	return t.activity
+}
+
+func (t *Transport) closeStream() {
+	t.streamMu.Lock()
+	defer t.streamMu.Unlock()
+	if t.count.Add(-1) != 0 {
+		return
+	}
+	// Keep the byte history, but detach the unanswered wait. A late read or
+	// write from a closed stream can only update the old activity.
+	previous := t.activity
+	t.activity = new(Activity)
+	t.activity.lastRead.Store(previous.lastRead.Load())
+	t.activity.lastWrite.Store(previous.lastWrite.Load())
+}
+
 // Health is a snapshot of the transports of one client.
 type Health struct {
 	Streams   int64
@@ -51,18 +74,23 @@ func (c *Client) Health() Health {
 		if t.closed.Load() {
 			continue
 		}
+		t.streamMu.Lock()
 		streams := t.count.Load()
+		read := t.activity.lastRead.Load()
+		write := t.activity.lastWrite.Load()
+		since := t.activity.pendingSince.Load()
+		t.streamMu.Unlock()
 		health.Streams += streams
-		if read := t.activity.lastRead.Load(); read > lastRead {
+		if read > lastRead {
 			lastRead = read
 		}
-		if write := t.activity.lastWrite.Load(); write > lastWrite {
+		if write > lastWrite {
 			lastWrite = write
 		}
 		if streams == 0 {
 			continue
 		}
-		if since := t.activity.pendingSince.Load(); since != 0 && (pending == 0 || since < pending) {
+		if since != 0 && (pending == 0 || since < pending) {
 			pending = since
 		}
 	}

@@ -272,8 +272,9 @@ type Transport struct {
 	cancel    context.CancelFunc
 	closeOnce sync.Once
 	closed    atomic.Bool
+	streamMu  sync.Mutex
 	count     atomic.Int64
-	activity  Activity
+	activity  *Activity
 	trace     *Trace
 }
 
@@ -294,7 +295,7 @@ func (t *Transport) bind(ctx context.Context) {
 }
 
 func NewTransport(dialFn DialFn, tlsConfig *vmess.TLSConfig, gunCfg *Config) *Transport {
-	wrap := &Transport{cfg: gunCfg}
+	wrap := &Transport{cfg: gunCfg, activity: new(Activity)}
 	dialFunc := func(ctx context.Context, network, addr string) (net.Conn, error) {
 		ctx, cancel := context.WithTimeout(ctx, C.DefaultTLSTimeout)
 		defer cancel()
@@ -423,13 +424,12 @@ func (t *Transport) dial(onClose func()) *Conn {
 			return response.Body, nil
 		},
 		writer:       writer,
-		activity:     &t.activity,
+		activity:     t.openStream(),
 		cancelStream: cancelStream,
 	}
 
-	t.count.Add(1)
 	conn.onClose = func() {
-		t.count.Add(-1)
+		t.closeStream()
 		if onClose != nil {
 			onClose()
 		}

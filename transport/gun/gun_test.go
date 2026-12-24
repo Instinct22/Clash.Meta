@@ -5,6 +5,7 @@ import (
 	"context"
 	"io"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -153,9 +154,9 @@ func trackedConn(transport *Transport, reply []byte) *Conn {
 			return frameReader{bytes.NewReader(reply)}, nil
 		},
 		writer:   discardWriter{writer},
-		activity: &transport.activity,
+		activity: transport.openStream(),
+		onClose:  transport.closeStream,
 	}
-	transport.count.Add(1)
 	return conn
 }
 
@@ -203,9 +204,91 @@ func TestHealthIgnoresTransportsWithoutStreams(t *testing.T) {
 	client.transports = []*Transport{transport}
 	conn := trackedConn(transport, nil)
 	_, _ = conn.Write([]byte("request"))
-	transport.count.Add(-1)
+	_ = conn.Close()
 
 	if health := client.Health(); !health.PendingSince.IsZero() {
 		t.Fatal("a transport with no streams was reported as waiting")
+	}
+}
+
+func TestHealthStartsFreshAfterLastStreamCloses(t *testing.T) {
+	server := newEchoServer(t)
+	client := NewClient(plainTransport(dialTo(server.Addr().String())), 1, 0, 0)
+	defer client.Close()
+	dial := func() *Conn {
+		t.Helper()
+		c, err := client.Dial()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c.(*Conn)
+	}
+	first := dial()
+	defer first.Close()
+	transport := client.transports[0]
+	if _, err := first.Write([]byte("unread")); err != nil {
+		t.Fatal(err)
+	}
+	before := client.Health()
+	if before.PendingSince.IsZero() {
+		t.Fatal("first write did not start a wait")
+	}
+	peer := dial()
+	defer peer.Close()
+	_ = first.Close()
+	if h := client.Health(); h.Streams != 1 || !h.PendingSince.Equal(before.PendingSince) {
+		t.Fatalf("closing one stream changed its peer's wait: %+v", h)
+	}
+	_ = peer.Close()
+	next := dial()
+	defer next.Close()
+	if client.transports[0] != transport {
+		t.Fatal("test requires reuse of the idle transport")
+	}
+	if h := client.Health(); h.Streams != 1 || !h.PendingSince.IsZero() || !h.LastWrite.Equal(before.LastWrite) {
+		t.Fatalf("new stream inherited an old wait or lost byte history: %+v", h)
+	}
+	// A read or write already underway can report its activity after Close.
+	first.markWrite()
+	if h := client.Health(); !h.PendingSince.IsZero() {
+		t.Fatalf("late write from a closed stream started a wait: %+v", h)
+	}
+	next.markWrite()
+	first.activity.read(time.Now().UnixNano())
+	if h := client.Health(); h.PendingSince.IsZero() {
+		t.Fatal("late read from a closed stream cleared the new wait")
+	}
+}
+
+func TestHealthConcurrentCloseAndReuse(t *testing.T) {
+	transport := NewTransport(nil, nil, &Config{})
+	defer transport.Close()
+	client := &Client{transports: []*Transport{transport}}
+	for i := 0; i < 100; i++ {
+		first, second := trackedConn(transport, nil), trackedConn(transport, nil)
+		first.markWrite()
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for _, c := range []*Conn{first, second} {
+			wg.Add(1)
+			go func(c *Conn) {
+				defer wg.Done()
+				<-start
+				_ = c.Close()
+			}(c)
+		}
+		close(start)
+		next := trackedConn(transport, nil)
+		next.markWrite()
+		wg.Wait()
+		if h := client.Health(); h.Streams != 1 || h.PendingSince.IsZero() {
+			t.Fatalf("lost the remaining stream's wait: %+v", h)
+		}
+		_ = next.Close()
+		fresh := trackedConn(transport, nil)
+		if h := client.Health(); h.Streams != 1 || !h.PendingSince.IsZero() {
+			t.Fatalf("wait survived the last close: %+v", h)
+		}
+		_ = fresh.Close()
 	}
 }
